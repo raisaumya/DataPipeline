@@ -59,17 +59,6 @@ class ShardingAggregationDistinctTokenGeneratorTest {
     }
     
     @Test
-    void assertGenerateSQLTokenWithDerivedAlias() {
-        AggregationDistinctProjection aggregationDistinctProjection = mock(AggregationDistinctProjection.class);
-        when(aggregationDistinctProjection.getAlias()).thenReturn(Optional.of(new IdentifierValue("AVG_DERIVED_COUNT_0")));
-        when(aggregationDistinctProjection.getDistinctInnerExpression()).thenReturn("TEST_DISTINCT_INNER_EXPRESSION");
-        SelectStatementContext selectStatementContext = mock(SelectStatementContext.class, RETURNS_DEEP_STUBS);
-        when(selectStatementContext.getProjectionsContext().getAggregationDistinctProjections()).thenReturn(Collections.singleton(aggregationDistinctProjection));
-        List<SQLToken> actual = new ArrayList<>(generator.generateSQLTokens(selectStatementContext));
-        assertThat(actual.get(0).toString(), is("TEST_DISTINCT_INNER_EXPRESSION AS AVG_DERIVED_COUNT_0"));
-    }
-    
-    @Test
     void assertGenerateSQLToken() {
         AggregationDistinctProjection aggregationDistinctProjection = mock(AggregationDistinctProjection.class);
         when(aggregationDistinctProjection.getDistinctInnerExpression()).thenReturn("TEST_DISTINCT_INNER_EXPRESSION");

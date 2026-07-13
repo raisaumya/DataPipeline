@@ -19,6 +19,10 @@ package org.apache.shardingsphere.sharding.merge.dql.groupby;
 
 import org.apache.shardingsphere.database.connector.core.metadata.database.enums.NullsOrderType;
 import org.apache.shardingsphere.database.connector.core.type.DatabaseType;
+import org.apache.shardingsphere.infra.binder.context.segment.select.groupby.GroupByContext;
+import org.apache.shardingsphere.infra.binder.context.segment.select.projection.ProjectionsContext;
+import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.AggregationProjection;
+import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.ExpressionProjection;
 import org.apache.shardingsphere.infra.binder.context.statement.type.dml.SelectStatementContext;
 import org.apache.shardingsphere.infra.executor.sql.execute.result.query.QueryResult;
 import org.apache.shardingsphere.infra.merge.result.MergedResult;
@@ -32,8 +36,11 @@ import org.apache.shardingsphere.sharding.merge.dql.ShardingDQLResultMerger;
 import org.apache.shardingsphere.sql.parser.statement.core.enums.AggregationType;
 import org.apache.shardingsphere.sql.parser.statement.core.enums.OrderDirection;
 import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.column.ColumnSegment;
+import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.expr.FunctionSegment;
+import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.expr.simple.LiteralExpressionSegment;
 import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.item.AggregationProjectionSegment;
 import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.item.ColumnProjectionSegment;
+import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.item.ExpressionProjectionSegment;
 import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.item.ProjectionsSegment;
 import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.item.ShorthandProjectionSegment;
 import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.order.GroupBySegment;
@@ -57,11 +64,17 @@ import java.math.BigDecimal;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -267,6 +280,128 @@ class GroupByMemoryMergedResultTest {
         assertFalse(actual.next());
     }
     
+    @Test
+    void assertMergeWithDuplicateIfNullExpression() throws SQLException {
+        FunctionSegment functionSegment = new FunctionSegment(0, 21, "IFNULL", "IFNULL(SUM(price), 0)");
+        AggregationProjectionSegment sumSegment = new AggregationProjectionSegment(7, 16, AggregationType.SUM, "SUM(price)");
+        LiteralExpressionSegment literalSegment = new LiteralExpressionSegment(19, 19, 0);
+        functionSegment.getParameters().add(sumSegment);
+        functionSegment.getParameters().add(literalSegment);
+        
+        ExpressionProjectionSegment expressionSegment1 = new ExpressionProjectionSegment(0, 21, "IFNULL(SUM(price), 0)", functionSegment);
+        expressionSegment1.setAlias(new AliasSegment(0, 0, new IdentifierValue("amount1")));
+        
+        ExpressionProjectionSegment expressionSegment2 = new ExpressionProjectionSegment(0, 21, "IFNULL(SUM(price), 0)", functionSegment);
+        expressionSegment2.setAlias(new AliasSegment(0, 0, new IdentifierValue("amount2")));
+        
+        ProjectionsSegment projectionsSegment = new ProjectionsSegment(0, 21);
+        projectionsSegment.getProjections().add(expressionSegment1);
+        projectionsSegment.getProjections().add(expressionSegment2);
+        
+        SimpleTableSegment tableSegment = new SimpleTableSegment(new TableNameSegment(28, 34, new IdentifierValue("t_order")));
+        
+        GroupBySegment groupBySegment = new GroupBySegment(0, 0, Collections.singletonList(new IndexOrderByItemSegment(0, 0, 4, OrderDirection.ASC, NullsOrderType.FIRST)));
+        OrderBySegment orderBySegment = new OrderBySegment(0, 0, Collections.singletonList(new IndexOrderByItemSegment(0, 0, 4, OrderDirection.ASC, NullsOrderType.FIRST)));
+        
+        SelectStatement selectStatement = SelectStatement.builder()
+                .databaseType(databaseType)
+                .projections(projectionsSegment)
+                .from(tableSegment)
+                .groupBy(groupBySegment)
+                .orderBy(orderBySegment)
+                .build();
+        
+        ShardingSphereDatabase database = mock(ShardingSphereDatabase.class, RETURNS_DEEP_STUBS);
+        when(database.getName()).thenReturn("foo_db");
+        SelectStatementContext selectStatementContext = new SelectStatementContext(
+                selectStatement, new ShardingSphereMetaData(Collections.singleton(database), mock(), mock(), mock()), "foo_db", Collections.emptyList());
+        
+        selectStatementContext.getProjectionsContext().getAggregationProjections().get(0).setIndex(3);
+        selectStatementContext.getProjectionsContext().getAggregationProjections().get(1).setIndex(3);
+        
+        ShardingSphereSchema schema = mock(ShardingSphereSchema.class);
+        when(schema.containsTable("t_order")).thenReturn(true);
+        when(schema.containsTable(any(IdentifierValue.class))).thenReturn(true);
+        
+        ShardingSphereTable table = mock(ShardingSphereTable.class);
+        when(schema.getTable("t_order")).thenReturn(table);
+        when(schema.getTable(any(IdentifierValue.class))).thenReturn(table);
+        when(table.containsColumn(anyString())).thenReturn(false);
+        
+        QueryResult queryResult = mock(QueryResult.class, RETURNS_DEEP_STUBS);
+        when(queryResult.getMetaData().getColumnCount()).thenReturn(4);
+        when(queryResult.getMetaData().getColumnLabel(1)).thenReturn("amount1");
+        when(queryResult.getMetaData().getColumnName(1)).thenReturn("amount1");
+        when(queryResult.getMetaData().getColumnLabel(2)).thenReturn("amount2");
+        when(queryResult.getMetaData().getColumnName(2)).thenReturn("amount2");
+        when(queryResult.getMetaData().getColumnLabel(3)).thenReturn("EXPR_DERIVED_0");
+        when(queryResult.getMetaData().getColumnName(3)).thenReturn("expr_derived_0");
+        when(queryResult.getMetaData().getColumnLabel(4)).thenReturn("user_id");
+        when(queryResult.getMetaData().getColumnName(4)).thenReturn("user_id");
+        when(queryResult.next()).thenReturn(true, false);
+        when(queryResult.getValue(1, Object.class)).thenReturn(null);
+        when(queryResult.getValue(2, Object.class)).thenReturn(null);
+        when(queryResult.getValue(3, Object.class)).thenReturn(15);
+        when(queryResult.getValue(4, Object.class)).thenReturn(100);
+        
+        GroupByMemoryMergedResult actual = new GroupByMemoryMergedResult(Collections.singletonList(queryResult), selectStatementContext, schema);
+        
+        assertTrue(actual.next());
+        assertThat(actual.getValue(1, Object.class).toString(), is("15"));
+        assertThat(actual.getValue(2, Object.class).toString(), is("15"));
+    }
+    
+    @Test
+    void assertMergeWithEmptyResultAndIfNullExpression() throws SQLException {
+        FunctionSegment functionSegment = new FunctionSegment(0, 21, "IFNULL", "IFNULL(SUM(price), 0)");
+        AggregationProjectionSegment sumSegment = new AggregationProjectionSegment(7, 16, AggregationType.SUM, "SUM(price)");
+        LiteralExpressionSegment literalSegment = new LiteralExpressionSegment(19, 19, 0);
+        functionSegment.getParameters().add(sumSegment);
+        functionSegment.getParameters().add(literalSegment);
+        
+        ExpressionProjectionSegment expressionSegment = new ExpressionProjectionSegment(0, 21, "IFNULL(SUM(price), 0)", functionSegment);
+        expressionSegment.setAlias(new AliasSegment(0, 0, new IdentifierValue("ifnull_col")));
+        
+        ProjectionsSegment projectionsSegment = new ProjectionsSegment(0, 21);
+        projectionsSegment.getProjections().add(expressionSegment);
+        
+        SimpleTableSegment tableSegment = new SimpleTableSegment(new TableNameSegment(28, 34, new IdentifierValue("t_order")));
+        
+        SelectStatement selectStatement = SelectStatement.builder()
+                .databaseType(databaseType)
+                .projections(projectionsSegment)
+                .from(tableSegment)
+                .build();
+        
+        ShardingSphereDatabase database = mock(ShardingSphereDatabase.class, RETURNS_DEEP_STUBS);
+        when(database.getName()).thenReturn("foo_db");
+        SelectStatementContext selectStatementContext = new SelectStatementContext(
+                selectStatement, new ShardingSphereMetaData(Collections.singleton(database), mock(), mock(), mock()), "foo_db", Collections.emptyList());
+        
+        selectStatementContext.getProjectionsContext().getAggregationProjections().get(0).setIndex(2);
+        
+        ShardingSphereSchema schema = mock(ShardingSphereSchema.class);
+        when(schema.containsTable("t_order")).thenReturn(true);
+        when(schema.containsTable(any(IdentifierValue.class))).thenReturn(true);
+        ShardingSphereTable table = mock(ShardingSphereTable.class);
+        when(schema.getTable("t_order")).thenReturn(table);
+        when(schema.getTable(any(IdentifierValue.class))).thenReturn(table);
+        when(table.containsColumn(anyString())).thenReturn(false);
+        
+        QueryResult queryResult = mock(QueryResult.class, RETURNS_DEEP_STUBS);
+        when(queryResult.getMetaData().getColumnCount()).thenReturn(2);
+        when(queryResult.getMetaData().getColumnLabel(1)).thenReturn("ifnull_col");
+        when(queryResult.getMetaData().getColumnName(1)).thenReturn("ifnull_col");
+        when(queryResult.getMetaData().getColumnLabel(2)).thenReturn("EXPR_DERIVED_0");
+        when(queryResult.getMetaData().getColumnName(2)).thenReturn("expr_derived_0");
+        when(queryResult.next()).thenReturn(false);
+        
+        GroupByMemoryMergedResult actual = new GroupByMemoryMergedResult(Collections.singletonList(queryResult), selectStatementContext, schema);
+        
+        assertTrue(actual.next(), "Expected synthetic aggregation row to be generated");
+        assertThat(actual.getValue(1, Object.class).toString(), is("0"));
+    }
+    
     private QueryResult createEmptyQueryResultWithCountGroupBy() throws SQLException {
         QueryResult result = mock(QueryResult.class, RETURNS_DEEP_STUBS);
         when(result.getMetaData().getColumnCount()).thenReturn(3);
@@ -361,6 +496,310 @@ class GroupByMemoryMergedResultTest {
         assertTrue(actual.next());
         assertThat((byte[]) actual.getValue(1, Object.class), is(new byte[]{(byte) 0x80}));
         assertFalse(actual.next());
+    }
+    
+    @Test
+    void assertMergeWithIfNullExpression() throws SQLException {
+        QueryResult queryResult = createIfNullQueryResult(null);
+        GroupByMemoryMergedResult actual = new GroupByMemoryMergedResult(
+                Collections.singletonList(queryResult), createIfNullSelectStatementContext(), createIfNullSchemaMock());
+        
+        assertTrue(actual.next());
+        assertThat(actual.getValue(1, Object.class).toString(), is("0"));
+    }
+    
+    @Test
+    void assertMergeWithIfNullExpressionWhenSumIsNotNull() throws SQLException {
+        QueryResult queryResult = createIfNullQueryResult(15);
+        GroupByMemoryMergedResult actual = new GroupByMemoryMergedResult(
+                Collections.singletonList(queryResult), createIfNullSelectStatementContext(), createIfNullSchemaMock());
+        
+        assertTrue(actual.next());
+        assertThat(actual.getValue(1, Object.class).toString(), is("15"));
+    }
+    
+    @Test
+    void assertMergeWithIfNullAvgExpression() throws SQLException {
+        FunctionSegment functionSegment = new FunctionSegment(0, 21, "IFNULL", "IFNULL(AVG(price), 0)");
+        AggregationProjectionSegment avgSegment = new AggregationProjectionSegment(7, 16, AggregationType.AVG, "AVG(price)");
+        LiteralExpressionSegment literalSegment = new LiteralExpressionSegment(19, 19, 0);
+        functionSegment.getParameters().add(avgSegment);
+        functionSegment.getParameters().add(literalSegment);
+        
+        ExpressionProjectionSegment expressionSegment = new ExpressionProjectionSegment(0, 21, "IFNULL(AVG(price), 0)", functionSegment);
+        
+        ProjectionsSegment projectionsSegment = new ProjectionsSegment(0, 21);
+        projectionsSegment.getProjections().add(expressionSegment);
+        
+        SimpleTableSegment tableSegment = new SimpleTableSegment(new TableNameSegment(28, 34, new IdentifierValue("t_order")));
+        
+        GroupBySegment groupBySegment = new GroupBySegment(0, 0, Collections.singletonList(new IndexOrderByItemSegment(0, 0, 5, OrderDirection.ASC, NullsOrderType.FIRST)));
+        OrderBySegment orderBySegment = new OrderBySegment(0, 0, Collections.singletonList(new IndexOrderByItemSegment(0, 0, 5, OrderDirection.ASC, NullsOrderType.FIRST)));
+        
+        SelectStatement selectStatement = SelectStatement.builder()
+                .databaseType(databaseType)
+                .projections(projectionsSegment)
+                .from(tableSegment)
+                .groupBy(groupBySegment)
+                .orderBy(orderBySegment)
+                .build();
+        
+        ShardingSphereDatabase database = mock(ShardingSphereDatabase.class, RETURNS_DEEP_STUBS);
+        when(database.getName()).thenReturn("foo_db");
+        SelectStatementContext selectStatementContext = new SelectStatementContext(
+                selectStatement, new ShardingSphereMetaData(Collections.singleton(database), mock(), mock(), mock()), "foo_db", Collections.emptyList());
+        
+        AggregationProjection avgProjection = selectStatementContext.getProjectionsContext().getAggregationProjections().get(0);
+        avgProjection.setIndex(2);
+        avgProjection.getDerivedAggregationProjections().get(0).setIndex(3);
+        avgProjection.getDerivedAggregationProjections().get(1).setIndex(4);
+        
+        ShardingSphereSchema schema = mock(ShardingSphereSchema.class);
+        when(schema.containsTable("t_order")).thenReturn(true);
+        when(schema.containsTable(any(IdentifierValue.class))).thenReturn(true);
+        
+        ShardingSphereTable table = mock(ShardingSphereTable.class);
+        when(schema.getTable("t_order")).thenReturn(table);
+        when(schema.getTable(any(IdentifierValue.class))).thenReturn(table);
+        when(table.containsColumn(anyString())).thenReturn(false);
+        
+        QueryResult queryResult = mock(QueryResult.class, RETURNS_DEEP_STUBS);
+        when(queryResult.getMetaData().getColumnCount()).thenReturn(5);
+        
+        when(queryResult.getMetaData().getColumnLabel(1)).thenReturn("IFNULL(AVG(price), 0)");
+        when(queryResult.getMetaData().getColumnName(1)).thenReturn("ifnull_col");
+        
+        when(queryResult.getMetaData().getColumnLabel(2)).thenReturn("AVG(price)");
+        when(queryResult.getMetaData().getColumnName(2)).thenReturn("avg_col");
+        
+        when(queryResult.getMetaData().getColumnLabel(3)).thenReturn("AVG_DERIVED_COUNT_0");
+        when(queryResult.getMetaData().getColumnName(3)).thenReturn("avg_derived_count_0");
+        
+        when(queryResult.getMetaData().getColumnLabel(4)).thenReturn("AVG_DERIVED_SUM_0");
+        when(queryResult.getMetaData().getColumnName(4)).thenReturn("avg_derived_sum_0");
+        
+        when(queryResult.getMetaData().getColumnLabel(5)).thenReturn("user_id");
+        when(queryResult.getMetaData().getColumnName(5)).thenReturn("user_id");
+        
+        when(queryResult.next()).thenReturn(true, false);
+        when(queryResult.getValue(1, Object.class)).thenReturn(null);
+        when(queryResult.getValue(2, Object.class)).thenReturn(new BigDecimal("5"));
+        when(queryResult.getValue(3, Object.class)).thenReturn(2);
+        when(queryResult.getValue(4, Object.class)).thenReturn(10);
+        when(queryResult.getValue(5, Object.class)).thenReturn(100);
+        
+        GroupByMemoryMergedResult actual = new GroupByMemoryMergedResult(Collections.singletonList(queryResult), selectStatementContext, schema);
+        
+        assertTrue(actual.next());
+        assertThat(actual.getValue(1, Object.class).toString(), is("5.0000"));
+    }
+    
+    @Test
+    void assertMergeWithCoalesceAvgExpression() throws SQLException {
+        FunctionSegment functionSegment = new FunctionSegment(0, 23, "COALESCE", "COALESCE(AVG(price), 0)");
+        AggregationProjectionSegment avgSegment = new AggregationProjectionSegment(9, 18, AggregationType.AVG, "AVG(price)");
+        LiteralExpressionSegment literalSegment = new LiteralExpressionSegment(21, 21, 0);
+        functionSegment.getParameters().add(avgSegment);
+        functionSegment.getParameters().add(literalSegment);
+        
+        ExpressionProjectionSegment expressionSegment = new ExpressionProjectionSegment(0, 23, "COALESCE(AVG(price), 0)", functionSegment);
+        
+        ProjectionsSegment projectionsSegment = new ProjectionsSegment(0, 23);
+        projectionsSegment.getProjections().add(expressionSegment);
+        
+        SimpleTableSegment tableSegment = new SimpleTableSegment(new TableNameSegment(30, 36, new IdentifierValue("t_order")));
+        
+        GroupBySegment groupBySegment = new GroupBySegment(0, 0, Collections.singletonList(new IndexOrderByItemSegment(0, 0, 5, OrderDirection.ASC, NullsOrderType.FIRST)));
+        OrderBySegment orderBySegment = new OrderBySegment(0, 0, Collections.singletonList(new IndexOrderByItemSegment(0, 0, 5, OrderDirection.ASC, NullsOrderType.FIRST)));
+        
+        SelectStatement selectStatement = SelectStatement.builder()
+                .databaseType(databaseType)
+                .projections(projectionsSegment)
+                .from(tableSegment)
+                .groupBy(groupBySegment)
+                .orderBy(orderBySegment)
+                .build();
+        
+        ShardingSphereDatabase database = mock(ShardingSphereDatabase.class, RETURNS_DEEP_STUBS);
+        when(database.getName()).thenReturn("foo_db");
+        SelectStatementContext selectStatementContext = new SelectStatementContext(
+                selectStatement, new ShardingSphereMetaData(Collections.singleton(database), mock(), mock(), mock()), "foo_db", Collections.emptyList());
+        
+        AggregationProjection avgProjection =
+                selectStatementContext.getProjectionsContext().getAggregationProjections().get(0);
+        avgProjection.setIndex(2);
+        avgProjection.getDerivedAggregationProjections().get(0).setIndex(3);
+        avgProjection.getDerivedAggregationProjections().get(1).setIndex(4);
+        
+        ShardingSphereSchema schema = mock(ShardingSphereSchema.class);
+        when(schema.containsTable("t_order")).thenReturn(true);
+        when(schema.containsTable(any(IdentifierValue.class))).thenReturn(true);
+        
+        ShardingSphereTable table = mock(ShardingSphereTable.class);
+        when(schema.getTable("t_order")).thenReturn(table);
+        when(schema.getTable(any(IdentifierValue.class))).thenReturn(table);
+        when(table.containsColumn(anyString())).thenReturn(false);
+        
+        QueryResult queryResult1 = mock(QueryResult.class, RETURNS_DEEP_STUBS);
+        when(queryResult1.getMetaData().getColumnCount()).thenReturn(5);
+        when(queryResult1.getMetaData().getColumnLabel(1)).thenReturn("COALESCE(AVG(price), 0)");
+        when(queryResult1.getMetaData().getColumnName(1)).thenReturn("coalesce_col");
+        when(queryResult1.getMetaData().getColumnLabel(2)).thenReturn("AVG(price)");
+        when(queryResult1.getMetaData().getColumnName(2)).thenReturn("avg_col");
+        when(queryResult1.getMetaData().getColumnLabel(3)).thenReturn("AVG_DERIVED_COUNT_0");
+        when(queryResult1.getMetaData().getColumnName(3)).thenReturn("avg_derived_count_0");
+        when(queryResult1.getMetaData().getColumnLabel(4)).thenReturn("AVG_DERIVED_SUM_0");
+        when(queryResult1.getMetaData().getColumnName(4)).thenReturn("avg_derived_sum_0");
+        when(queryResult1.getMetaData().getColumnLabel(5)).thenReturn("user_id");
+        when(queryResult1.getMetaData().getColumnName(5)).thenReturn("user_id");
+        when(queryResult1.next()).thenReturn(true, false);
+        when(queryResult1.getValue(1, Object.class)).thenReturn(null);
+        when(queryResult1.getValue(2, Object.class)).thenReturn(new BigDecimal("5"));
+        when(queryResult1.getValue(3, Object.class)).thenReturn(2);
+        when(queryResult1.getValue(4, Object.class)).thenReturn(10);
+        when(queryResult1.getValue(5, Object.class)).thenReturn(100);
+        
+        QueryResult queryResult2 = mock(QueryResult.class, RETURNS_DEEP_STUBS);
+        when(queryResult2.getMetaData().getColumnCount()).thenReturn(5);
+        when(queryResult2.getMetaData().getColumnLabel(1)).thenReturn("COALESCE(AVG(price), 0)");
+        when(queryResult2.getMetaData().getColumnName(1)).thenReturn("coalesce_col");
+        when(queryResult2.getMetaData().getColumnLabel(2)).thenReturn("AVG(price)");
+        when(queryResult2.getMetaData().getColumnName(2)).thenReturn("avg_col");
+        when(queryResult2.getMetaData().getColumnLabel(3)).thenReturn("AVG_DERIVED_COUNT_0");
+        when(queryResult2.getMetaData().getColumnName(3)).thenReturn("avg_derived_count_0");
+        when(queryResult2.getMetaData().getColumnLabel(4)).thenReturn("AVG_DERIVED_SUM_0");
+        when(queryResult2.getMetaData().getColumnName(4)).thenReturn("avg_derived_sum_0");
+        when(queryResult2.getMetaData().getColumnLabel(5)).thenReturn("user_id");
+        when(queryResult2.getMetaData().getColumnName(5)).thenReturn("user_id");
+        when(queryResult2.next()).thenReturn(true, false);
+        when(queryResult2.getValue(1, Object.class)).thenReturn(null);
+        when(queryResult2.getValue(2, Object.class)).thenReturn(new BigDecimal("10"));
+        when(queryResult2.getValue(3, Object.class)).thenReturn(3);
+        when(queryResult2.getValue(4, Object.class)).thenReturn(30);
+        when(queryResult2.getValue(5, Object.class)).thenReturn(100);
+        
+        GroupByMemoryMergedResult actual = new GroupByMemoryMergedResult(Arrays.asList(queryResult1, queryResult2), selectStatementContext, schema);
+        
+        assertTrue(actual.next());
+        assertThat(actual.getValue(1, Object.class).toString(), is("8.0000"));
+    }
+    
+    @Test
+    void assertNextWithExpressionDerivedAggregationsForEmptyResultSet() throws SQLException {
+        when(database.getName()).thenReturn("db_schema");
+        QueryResult queryResult = mock(QueryResult.class, RETURNS_DEEP_STUBS);
+        when(queryResult.next()).thenReturn(false);
+        when(queryResult.getMetaData().getColumnCount()).thenReturn(2);
+        when(queryResult.getMetaData().getColumnLabel(1)).thenReturn("EXPR");
+        when(queryResult.getMetaData().getColumnLabel(2)).thenReturn("COUNT(*)");
+        
+        SelectStatementContext mockContext = mock(SelectStatementContext.class, RETURNS_DEEP_STUBS);
+        
+        ProjectionsContext projectionsContext = mock(ProjectionsContext.class);
+        when(mockContext.getProjectionsContext()).thenReturn(projectionsContext);
+        
+        GroupByContext groupByContext = mock(GroupByContext.class);
+        when(groupByContext.getItems()).thenReturn(Collections.emptyList());
+        when(mockContext.getGroupByContext()).thenReturn(groupByContext);
+        
+        FunctionSegment functionSegment = new FunctionSegment(0, 20, "IFNULL", "IFNULL(COUNT(*), 99)");
+        AggregationProjectionSegment aggrSegment = new AggregationProjectionSegment(7, 14, AggregationType.COUNT, "COUNT(*)");
+        LiteralExpressionSegment literalSegment = new LiteralExpressionSegment(17, 17, 99);
+        functionSegment.getParameters().addAll(Arrays.asList(aggrSegment, literalSegment));
+        
+        ExpressionProjectionSegment expressionSegment = new ExpressionProjectionSegment(0, 20, "IFNULL(COUNT(*), 99)", functionSegment);
+        ExpressionProjection expressionProjection = new ExpressionProjection(expressionSegment, null, databaseType);
+        
+        AggregationProjection derivedAggr = new AggregationProjection(AggregationType.COUNT, aggrSegment, new IdentifierValue("EXPR_DERIVED_0"), null);
+        derivedAggr.setIndex(2);
+        
+        Map<ExpressionProjection, List<AggregationProjection>> expressionDerivedAggregations = new LinkedHashMap<>();
+        expressionDerivedAggregations.put(expressionProjection, Collections.singletonList(derivedAggr));
+        when(projectionsContext.getExpressionDerivedAggregations()).thenReturn(expressionDerivedAggregations);
+        when(projectionsContext.getProjections()).thenReturn(Arrays.asList(expressionProjection, derivedAggr));
+        when(projectionsContext.getAggregationProjections()).thenReturn(Collections.singletonList(derivedAggr));
+        when(projectionsContext.getExpandProjections()).thenReturn(Arrays.asList(expressionProjection, derivedAggr));
+        
+        SelectStatement mockStatement = mock(SelectStatement.class);
+        when(mockContext.getSqlStatement()).thenReturn(mockStatement);
+        when(mockStatement.getGroupBy()).thenReturn(Optional.empty());
+        when(mockStatement.getOrderBy()).thenReturn(Optional.empty());
+        
+        ShardingSphereSchema mockSchema = mock(ShardingSphereSchema.class);
+        
+        MergedResult actual = new GroupByMemoryMergedResult(Collections.singletonList(queryResult), mockContext, mockSchema);
+        
+        assertTrue(actual.next());
+        assertThat(actual.getValue(1, Object.class), is(0));
+    }
+    
+    private SelectStatementContext createIfNullSelectStatementContext() {
+        FunctionSegment functionSegment = new FunctionSegment(0, 21, "IFNULL", "IFNULL(SUM(price), 0)");
+        AggregationProjectionSegment sumSegment = new AggregationProjectionSegment(7, 16, AggregationType.SUM, "SUM(price)");
+        LiteralExpressionSegment literalSegment = new LiteralExpressionSegment(19, 19, 0);
+        functionSegment.getParameters().add(sumSegment);
+        functionSegment.getParameters().add(literalSegment);
+        
+        ExpressionProjectionSegment expressionSegment = new ExpressionProjectionSegment(0, 21, "IFNULL(SUM(price), 0)", functionSegment);
+        
+        ProjectionsSegment projectionsSegment = new ProjectionsSegment(0, 21);
+        projectionsSegment.getProjections().add(expressionSegment);
+        
+        SimpleTableSegment tableSegment = new SimpleTableSegment(new TableNameSegment(28, 34, new IdentifierValue("t_order")));
+        
+        GroupBySegment groupBySegment = new GroupBySegment(0, 0, Collections.singletonList(new IndexOrderByItemSegment(0, 0, 3, OrderDirection.ASC, NullsOrderType.FIRST)));
+        OrderBySegment orderBySegment = new OrderBySegment(0, 0, Collections.singletonList(new IndexOrderByItemSegment(0, 0, 3, OrderDirection.ASC, NullsOrderType.FIRST)));
+        
+        SelectStatement selectStatement = SelectStatement.builder()
+                .databaseType(databaseType)
+                .projections(projectionsSegment)
+                .from(tableSegment)
+                .groupBy(groupBySegment)
+                .orderBy(orderBySegment)
+                .build();
+        
+        ShardingSphereDatabase database = mock(ShardingSphereDatabase.class, RETURNS_DEEP_STUBS);
+        when(database.getName()).thenReturn("foo_db");
+        SelectStatementContext context = new SelectStatementContext(
+                selectStatement, new ShardingSphereMetaData(Collections.singleton(database), mock(), mock(), mock()), "foo_db", Collections.emptyList());
+        
+        context.getProjectionsContext().getAggregationProjections().get(0).setIndex(2);
+        
+        return context;
+    }
+    
+    private ShardingSphereSchema createIfNullSchemaMock() {
+        ShardingSphereSchema schema = mock(ShardingSphereSchema.class);
+        when(schema.containsTable("t_order")).thenReturn(true);
+        when(schema.containsTable(any(IdentifierValue.class))).thenReturn(true);
+        
+        ShardingSphereTable table = mock(ShardingSphereTable.class);
+        when(schema.getTable("t_order")).thenReturn(table);
+        when(schema.getTable(any(IdentifierValue.class))).thenReturn(table);
+        when(table.containsColumn(anyString())).thenReturn(false);
+        
+        return schema;
+    }
+    
+    private QueryResult createIfNullQueryResult(final Integer sumValue) throws SQLException {
+        QueryResult queryResult = mock(QueryResult.class, RETURNS_DEEP_STUBS);
+        when(queryResult.getMetaData().getColumnCount()).thenReturn(3);
+        
+        when(queryResult.getMetaData().getColumnLabel(1)).thenReturn("IFNULL(SUM(price), 0)");
+        when(queryResult.getMetaData().getColumnName(1)).thenReturn("ifnull_col");
+        
+        when(queryResult.getMetaData().getColumnLabel(2)).thenReturn("EXPR_DERIVED_0");
+        when(queryResult.getMetaData().getColumnName(2)).thenReturn("expr_derived_0");
+        
+        when(queryResult.getMetaData().getColumnLabel(3)).thenReturn("user_id");
+        when(queryResult.getMetaData().getColumnName(3)).thenReturn("user_id");
+        
+        when(queryResult.next()).thenReturn(true, false);
+        when(queryResult.getValue(1, Object.class)).thenReturn(null);
+        when(queryResult.getValue(2, Object.class)).thenReturn(sumValue);
+        when(queryResult.getValue(3, Object.class)).thenReturn(100);
+        
+        return queryResult;
     }
     
     private QueryResult createDistinctVarBinaryQueryResult() throws SQLException {

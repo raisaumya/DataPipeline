@@ -24,12 +24,14 @@ import org.apache.shardingsphere.infra.binder.context.segment.select.projection.
 import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.AggregationProjection;
 import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.ColumnProjection;
 import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.DerivedProjection;
+import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.ExpressionProjection;
 import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.ShorthandProjection;
 import org.apache.shardingsphere.sql.parser.statement.core.util.SQLUtils;
 import org.apache.shardingsphere.sql.parser.statement.core.value.identifier.IdentifierValue;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -52,33 +54,23 @@ public final class ProjectionsContext {
     
     private final Collection<Projection> projections;
     
-    private final Collection<AggregationDistinctProjection> aggregationDistinctProjections;
-    
     private final List<Projection> expandProjections;
     
     private final boolean containsLastInsertIdProjection;
     
     private final Map<String, Integer> columnLabelAndIndexMap;
     
+    @Getter
+    private final Map<ExpressionProjection, List<AggregationProjection>> expressionDerivedAggregations = new LinkedHashMap<>();
+    
     public ProjectionsContext(final int startIndex, final int stopIndex, final boolean distinctRow, final Collection<Projection> projections) {
         this.startIndex = startIndex;
         this.stopIndex = stopIndex;
         this.distinctRow = distinctRow;
         this.projections = projections;
-        aggregationDistinctProjections = createAggregationDistinctProjections();
         expandProjections = createExpandProjections();
         containsLastInsertIdProjection = isContainsLastInsertIdProjection(projections);
         columnLabelAndIndexMap = createColumnLabelAndIndexMap(expandProjections);
-    }
-    
-    private Collection<AggregationDistinctProjection> createAggregationDistinctProjections() {
-        Collection<AggregationDistinctProjection> result = new LinkedList<>();
-        for (Projection each : projections) {
-            if (each instanceof AggregationDistinctProjection) {
-                result.add((AggregationDistinctProjection) each);
-            }
-        }
-        return result;
     }
     
     private List<Projection> createExpandProjections() {
@@ -115,10 +107,11 @@ public final class ProjectionsContext {
     public Optional<String> findAlias(final String projectionName) {
         for (Projection each : projections) {
             if (each instanceof ShorthandProjection) {
-                Optional<Projection> projection =
-                        ((ShorthandProjection) each).getActualColumns().stream().filter(optional -> projectionName.equalsIgnoreCase(getOriginalColumnName(optional))).findFirst();
+                Optional<Projection> projection = ((ShorthandProjection) each).getActualColumns().stream()
+                        .filter(optional -> projectionName.equalsIgnoreCase(getOriginalColumnName(optional)))
+                        .findFirst();
                 if (projection.isPresent()) {
-                    return projection.map(Projection::getExpression);
+                    return projection.flatMap(Projection::getAlias).map(IdentifierValue::getValue);
                 }
             }
             if (projectionName.equalsIgnoreCase(SQLUtils.getExactlyValue(each.getExpression()))) {
@@ -161,6 +154,24 @@ public final class ProjectionsContext {
                 AggregationProjection aggregationProjection = (AggregationProjection) each;
                 result.add(aggregationProjection);
                 result.addAll(aggregationProjection.getDerivedAggregationProjections());
+            }
+        }
+        for (List<AggregationProjection> derivedAggregations : expressionDerivedAggregations.values()) {
+            result.addAll(derivedAggregations);
+        }
+        return result;
+    }
+    
+    /**
+     * Get aggregation distinct projections.
+     *
+     * @return aggregation distinct projections
+     */
+    public Collection<AggregationDistinctProjection> getAggregationDistinctProjections() {
+        Collection<AggregationDistinctProjection> result = new LinkedList<>();
+        for (Projection each : projections) {
+            if (each instanceof AggregationDistinctProjection) {
+                result.add((AggregationDistinctProjection) each);
             }
         }
         return result;

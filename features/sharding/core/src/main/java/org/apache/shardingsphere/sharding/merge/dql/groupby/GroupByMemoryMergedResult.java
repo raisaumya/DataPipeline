@@ -21,6 +21,7 @@ import org.apache.shardingsphere.database.exception.core.exception.syntax.table.
 import org.apache.shardingsphere.infra.binder.context.segment.select.projection.Projection;
 import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.AggregationDistinctProjection;
 import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.AggregationProjection;
+import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.ExpressionProjection;
 import org.apache.shardingsphere.infra.binder.context.statement.SQLStatementContext;
 import org.apache.shardingsphere.infra.binder.context.statement.type.dml.SelectStatementContext;
 import org.apache.shardingsphere.infra.exception.ShardingSpherePreconditions;
@@ -41,12 +42,9 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 
 /**
  * Memory merged result for group by.
@@ -71,6 +69,7 @@ public final class GroupByMemoryMergedResult extends MemoryMergedResult<Sharding
             }
         }
         setAggregationValueToMemoryRow(selectStatementContext, dataMap, aggregationMap);
+        setExpressionValueToMemoryRow(selectStatementContext, dataMap);
         List<Boolean> valueCaseSensitive = queryResults.isEmpty() ? Collections.emptyList() : getValueCaseSensitive(queryResults.iterator().next(), selectStatementContext, schema);
         return getMemoryResultSetRows(selectStatementContext, dataMap, valueCaseSensitive);
     }
@@ -81,9 +80,13 @@ public final class GroupByMemoryMergedResult extends MemoryMergedResult<Sharding
         if (!dataMap.containsKey(groupByValue)) {
             dataMap.put(groupByValue, new MemoryQueryResultRow(queryResult));
         }
-        aggregationMap.computeIfAbsent(groupByValue, unused -> selectStatementContext.getProjectionsContext().getAggregationProjections().stream()
-                .collect(Collectors.toMap(Function.identity(),
-                        input -> AggregationUnitFactory.create(input.getType(), input instanceof AggregationDistinctProjection, input.getSeparator().orElse(null)))));
+        if (!aggregationMap.containsKey(groupByValue)) {
+            Map<AggregationProjection, AggregationUnit> units = new HashMap<>(selectStatementContext.getProjectionsContext().getAggregationProjections().size(), 1F);
+            for (AggregationProjection each : selectStatementContext.getProjectionsContext().getAggregationProjections()) {
+                units.put(each, AggregationUnitFactory.create(each.getType(), each instanceof AggregationDistinctProjection, each.getSeparator().orElse(null)));
+            }
+            aggregationMap.put(groupByValue, units);
+        }
     }
     
     private void aggregate(final SelectStatementContext selectStatementContext, final QueryResult queryResult,
@@ -149,7 +152,15 @@ public final class GroupByMemoryMergedResult extends MemoryMergedResult<Sharding
                 return Collections.emptyList();
             }
             Object[] data = generateReturnData(selectStatementContext);
-            return Collections.singletonList(new MemoryQueryResultRow(data));
+            MemoryQueryResultRow syntheticRow = new MemoryQueryResultRow(data);
+            
+            Map<ExpressionProjection, List<AggregationProjection>> expressionDerivedAggregations = selectStatementContext.getProjectionsContext().getExpressionDerivedAggregations();
+            if (expressionDerivedAggregations != null && !expressionDerivedAggregations.isEmpty()) {
+                Map<ExpressionProjection, Integer> expressionIndices = getExpressionIndices(selectStatementContext, expressionDerivedAggregations);
+                evaluateExpressionValue(expressionDerivedAggregations, expressionIndices, syntheticRow);
+            }
+            
+            return Collections.singletonList(syntheticRow);
         }
         List<MemoryQueryResultRow> result = new ArrayList<>(dataMap.values());
         result.sort(new GroupByRowComparator(selectStatementContext, valueCaseSensitive));
@@ -157,13 +168,90 @@ public final class GroupByMemoryMergedResult extends MemoryMergedResult<Sharding
     }
     
     private Object[] generateReturnData(final SelectStatementContext selectStatementContext) {
-        List<Projection> projections = new LinkedList<>(selectStatementContext.getProjectionsContext().getExpandProjections());
-        Object[] result = new Object[projections.size()];
-        for (int i = 0; i < projections.size(); i++) {
-            if (projections.get(i) instanceof AggregationProjection && AggregationType.COUNT == ((AggregationProjection) projections.get(i)).getType()) {
+        int maxColumnIndex = calculateMaxColumnIndex(selectStatementContext);
+        Object[] result = new Object[maxColumnIndex];
+        
+        List<Projection> expandProjections = selectStatementContext.getProjectionsContext().getExpandProjections();
+        for (int i = 0; i < expandProjections.size(); i++) {
+            if (expandProjections.get(i) instanceof AggregationProjection && AggregationType.COUNT == ((AggregationProjection) expandProjections.get(i)).getType()) {
                 result[i] = 0;
             }
         }
+        
+        for (AggregationProjection each : selectStatementContext.getProjectionsContext().getAggregationProjections()) {
+            if (AggregationType.COUNT == each.getType() && each.getIndex() > 0) {
+                result[each.getIndex() - 1] = 0;
+            }
+        }
+        
+        for (List<AggregationProjection> derivedList : selectStatementContext.getProjectionsContext().getExpressionDerivedAggregations().values()) {
+            for (AggregationProjection each : derivedList) {
+                if (AggregationType.COUNT == each.getType() && each.getIndex() > 0) {
+                    result[each.getIndex() - 1] = 0;
+                }
+            }
+        }
         return result;
+    }
+    
+    private int calculateMaxColumnIndex(final SelectStatementContext selectStatementContext) {
+        int maxColumnIndex = selectStatementContext.getProjectionsContext().getExpandProjections().size();
+        
+        for (AggregationProjection each : selectStatementContext.getProjectionsContext().getAggregationProjections()) {
+            maxColumnIndex = Math.max(maxColumnIndex, each.getIndex());
+        }
+        
+        for (List<AggregationProjection> derivedList : selectStatementContext.getProjectionsContext().getExpressionDerivedAggregations().values()) {
+            for (AggregationProjection each : derivedList) {
+                maxColumnIndex = Math.max(maxColumnIndex, each.getIndex());
+            }
+        }
+        return maxColumnIndex;
+    }
+    
+    private void setExpressionValueToMemoryRow(final SelectStatementContext selectStatementContext, final Map<GroupByValue, MemoryQueryResultRow> dataMap) {
+        Map<ExpressionProjection, List<AggregationProjection>> expressionDerivedAggregations = selectStatementContext.getProjectionsContext().getExpressionDerivedAggregations();
+        if (expressionDerivedAggregations == null || expressionDerivedAggregations.isEmpty()) {
+            return;
+        }
+        
+        Map<ExpressionProjection, Integer> expressionIndices = getExpressionIndices(selectStatementContext, expressionDerivedAggregations);
+        for (MemoryQueryResultRow each : dataMap.values()) {
+            evaluateExpressionValue(expressionDerivedAggregations, expressionIndices, each);
+        }
+    }
+    
+    private Map<ExpressionProjection, Integer> getExpressionIndices(final SelectStatementContext selectStatementContext,
+                                                                    final Map<ExpressionProjection, List<AggregationProjection>> expressionDerivedAggregations) {
+        List<Projection> expandProjections = selectStatementContext.getProjectionsContext().getExpandProjections();
+        Map<ExpressionProjection, Integer> expressionIndices = new HashMap<>(expressionDerivedAggregations.size(), 1F);
+        for (ExpressionProjection each : expressionDerivedAggregations.keySet()) {
+            expressionIndices.put(each, expandProjections.indexOf(each) + 1);
+        }
+        return expressionIndices;
+    }
+    
+    private void evaluateExpressionValue(final Map<ExpressionProjection, List<AggregationProjection>> expressionDerivedAggregations,
+                                         final Map<ExpressionProjection, Integer> expressionIndices, final MemoryQueryResultRow row) {
+        for (Entry<ExpressionProjection, List<AggregationProjection>> exprEntry : expressionDerivedAggregations.entrySet()) {
+            
+            int columnIndex = expressionIndices.getOrDefault(exprEntry.getKey(), -1);
+            
+            Class<?> targetType = null;
+            if (columnIndex > 0) {
+                Object existingValue = row.getCell(columnIndex);
+                targetType = existingValue != null ? existingValue.getClass() : null;
+            }
+            
+            Object evaluatedValue = AggregationWrapperExpressionEvaluator.evaluate(
+                    exprEntry.getKey().getExpressionSegment().getExpr(),
+                    exprEntry.getValue(),
+                    row,
+                    targetType);
+            
+            if (columnIndex > 0 && evaluatedValue != null) {
+                row.setCell(columnIndex, evaluatedValue);
+            }
+        }
     }
 }

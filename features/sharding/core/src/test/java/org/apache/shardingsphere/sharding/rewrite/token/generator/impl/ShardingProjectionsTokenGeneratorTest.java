@@ -23,6 +23,7 @@ import org.apache.shardingsphere.infra.binder.context.segment.select.projection.
 import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.AggregationDistinctProjection;
 import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.AggregationProjection;
 import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.DerivedProjection;
+import org.apache.shardingsphere.infra.binder.context.segment.select.projection.impl.ExpressionProjection;
 import org.apache.shardingsphere.infra.binder.context.statement.SQLStatementContext;
 import org.apache.shardingsphere.infra.binder.context.statement.type.dml.SelectStatementContext;
 import org.apache.shardingsphere.infra.route.context.RouteContext;
@@ -36,7 +37,6 @@ import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.column.Co
 import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.item.AggregationProjectionSegment;
 import org.apache.shardingsphere.sql.parser.statement.core.segment.dml.order.item.ColumnOrderByItemSegment;
 import org.apache.shardingsphere.sql.parser.statement.core.segment.generic.OwnerSegment;
-import org.apache.shardingsphere.sql.parser.statement.core.statement.type.dml.SelectStatement;
 import org.apache.shardingsphere.sql.parser.statement.core.value.identifier.IdentifierValue;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -44,6 +44,10 @@ import org.junit.jupiter.api.Test;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -52,6 +56,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import org.apache.shardingsphere.sql.parser.statement.core.statement.type.dml.SelectStatement;
 
 class ShardingProjectionsTokenGeneratorTest {
     
@@ -84,6 +89,8 @@ class ShardingProjectionsTokenGeneratorTest {
     void assertIsNotGenerateSQLTokenWithNotContainsDerivedProjection() {
         SelectStatementContext sqlStatementContext = mock(SelectStatementContext.class, RETURNS_DEEP_STUBS);
         when(sqlStatementContext.getProjectionsContext().getProjections()).thenReturn(Collections.singleton(mock()));
+        when(sqlStatementContext.getProjectionsContext().getAggregationProjections().isEmpty()).thenReturn(true);
+        when(sqlStatementContext.getProjectionsContext().getExpressionDerivedAggregations().isEmpty()).thenReturn(true);
         assertFalse(generator.isGenerateSQLToken(sqlStatementContext));
     }
     
@@ -115,10 +122,67 @@ class ShardingProjectionsTokenGeneratorTest {
                 is(", foo_agg_expr AS foo_agg_alias , foo_tbl_0.foo_derived_col AS foo_derived_alias , bar_derived_col AS bar_derived_alias , other_expr AS other_alias "));
     }
     
+    @Test
+    void assertGenerateSQLTokenWithExpressionDerivedAvgAggregation() {
+        SelectStatementContext selectStatementContext = mock(SelectStatementContext.class, RETURNS_DEEP_STUBS);
+        when(selectStatementContext.getProjectionsContext().getProjections()).thenReturn(Collections.emptyList());
+        when(selectStatementContext.getProjectionsContext().getStopIndex()).thenReturn(2);
+        when(selectStatementContext.getSqlStatement()).thenReturn(SelectStatement.builder().databaseType(databaseType).build());
+        
+        AggregationProjection avgProjection = mock(AggregationProjection.class, RETURNS_DEEP_STUBS);
+        when(avgProjection.getExpression()).thenReturn("AVG(price)");
+        when(avgProjection.getAlias()).thenReturn(Optional.of(new IdentifierValue("avg_alias")));
+        
+        AggregationProjection countProjection = mock(AggregationProjection.class, RETURNS_DEEP_STUBS);
+        when(countProjection.getExpression()).thenReturn("COUNT(price)");
+        when(countProjection.getAlias()).thenReturn(Optional.of(new IdentifierValue("AVG_DERIVED_COUNT_0")));
+        
+        AggregationProjection sumProjection = mock(AggregationProjection.class, RETURNS_DEEP_STUBS);
+        when(sumProjection.getExpression()).thenReturn("SUM(price)");
+        when(sumProjection.getAlias()).thenReturn(Optional.of(new IdentifierValue("AVG_DERIVED_SUM_0")));
+        
+        when(avgProjection.getDerivedAggregationProjections()).thenReturn(Arrays.asList(countProjection, sumProjection));
+        
+        Map<ExpressionProjection, List<AggregationProjection>> expressionDerivedAggregations = new java.util.LinkedHashMap<>();
+        expressionDerivedAggregations.put(mock(ExpressionProjection.class),
+                Collections.singletonList(avgProjection));
+        
+        when(selectStatementContext.getProjectionsContext().getExpressionDerivedAggregations()).thenReturn(expressionDerivedAggregations);
+        
+        ProjectionsToken actual = generator.generateSQLToken(selectStatementContext);
+        assertThat(actual.toString(routeUnit),
+                is(", AVG(price) AS avg_alias , COUNT(price) AS AVG_DERIVED_COUNT_0 , SUM(price) AS AVG_DERIVED_SUM_0 "));
+    }
+    
+    @Test
+    void assertGenerateSQLTokenWithExpressionDerivedAggregations() {
+        SelectStatementContext selectStatementContext = mock(SelectStatementContext.class, RETURNS_DEEP_STUBS);
+        
+        Map<ExpressionProjection, List<AggregationProjection>> expressionDerivedAggregations = new LinkedHashMap<>();
+        
+        ExpressionProjection mockExpression = mock(ExpressionProjection.class);
+        expressionDerivedAggregations.put(mockExpression, Collections.emptyList());
+        
+        when(selectStatementContext.getProjectionsContext().getExpressionDerivedAggregations()).thenReturn(expressionDerivedAggregations);
+        when(selectStatementContext.getProjectionsContext().getProjections()).thenReturn(Collections.emptyList());
+        
+        final ShardingProjectionsTokenGenerator generator = new ShardingProjectionsTokenGenerator();
+        assertTrue(generator.isGenerateSQLToken(selectStatementContext));
+    }
+    
     private AggregationProjection createAggregationProjection() {
-        AggregationDistinctProjection derivedProjection = new AggregationDistinctProjection(0, 0, AggregationType.COUNT, new AggregationProjectionSegment(0, 0, AggregationType.COUNT, ""),
-                new IdentifierValue("foo_agg_alias"), "foo_agg_expr", databaseType);
-        AggregationProjection result = new AggregationDistinctProjection(0, 0, AggregationType.COUNT, new AggregationProjectionSegment(0, 0, AggregationType.COUNT, ""), null, "", databaseType);
+        AggregationDistinctProjection derivedProjection = new AggregationDistinctProjection(
+                0, 0, AggregationType.COUNT,
+                new AggregationProjectionSegment(0, 0, AggregationType.COUNT, ""),
+                new IdentifierValue("foo_agg_alias"),
+                "foo_agg_expr",
+                databaseType);
+        AggregationProjection result = new AggregationDistinctProjection(
+                0, 0, AggregationType.COUNT,
+                new AggregationProjectionSegment(0, 0, AggregationType.COUNT, ""),
+                null,
+                "",
+                databaseType);
         result.getDerivedAggregationProjections().add(derivedProjection);
         return result;
     }
