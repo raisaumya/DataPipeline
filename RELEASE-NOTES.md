@@ -80,6 +80,7 @@
 1. Sharding: Fix HASH_MOD routing mismatch for same negative numeric values across numeric Java types with compatibility switch `normalize-numeric-int-range` - [#38327](https://github.com/apache/shardingsphere/pull/38327)
 1. Proxy Native: Support building Proxy Native via GraalVM CE for JDK 25 - [#38682](https://github.com/apache/shardingsphere/pull/38682)
 1. SQL Parser: Support SQLServer table variable declaration parse - [#38904](https://github.com/apache/shardingsphere/pull/38904)
+1. SQL Binder: Add SYSTEM_USER to SQL92 unparenthesized function names so it binds as a niladic function instead of a column - [#39102](https://github.com/apache/shardingsphere/pull/39102)
 
 ## Release 5.5.3
 
