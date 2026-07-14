@@ -17,35 +17,51 @@
 
 package org.apache.shardingsphere.database.protocol.firebird.packet.command.query.blob;
 
+import io.netty.buffer.Unpooled;
 import org.apache.shardingsphere.database.protocol.firebird.payload.FirebirdPacketPayload;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.util.Iterator;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
-class FirebirdSeekBlobCommandPacketTest {
+@ExtendWith(MockitoExtension.class)
+class FirebirdBatchBlobSegmentsCommandPacketTest {
+    
+    @Mock
+    private FirebirdPacketPayload payload;
     
     @Test
-    void assertSeekBlobPacket() {
-        FirebirdPacketPayload payload = mock(FirebirdPacketPayload.class);
-        when(payload.readInt4()).thenReturn(21, 2, 128);
-        FirebirdSeekBlobCommandPacket packet = new FirebirdSeekBlobCommandPacket(payload);
+    void assertBatchSegmentsWithBlobPacket() {
+        when(payload.readBlobHandle()).thenReturn(11);
+        when(payload.readInt4()).thenReturn(9);
+        when(payload.readBuffer()).thenReturn(Unpooled.wrappedBuffer(new byte[]{2, 0, 1, 2, 3, 0, 3, 4, 5}));
+        FirebirdBatchBlobSegmentsCommandPacket packet = new FirebirdBatchBlobSegmentsCommandPacket(payload);
+        assertThat(packet.getBlobHandle(), is(11));
+        assertThat(packet.getSegmentLength(), is(9));
+        assertThat(packet.getSegments().size(), is(2));
+        Iterator<byte[]> iterator = packet.getSegments().iterator();
+        assertThat(iterator.next(), is(new byte[]{1, 2}));
+        assertThat(iterator.next(), is(new byte[]{3, 4, 5}));
         verify(payload).skipReserved(4);
-        verify(payload, times(3)).readInt4();
-        assertThat(packet.getBlobHandle(), is(21));
-        assertThat(packet.getSeekMode(), is(2));
-        assertThat(packet.getOffset(), is(128));
+        verify(payload).readBlobHandle();
+        verify(payload).readInt4();
+        verify(payload).readBuffer();
         packet.write(payload);
         verifyNoMoreInteractions(payload);
     }
     
     @Test
     void assertGetLength() {
-        assertThat(FirebirdSeekBlobCommandPacket.getLength(), is(16));
+        when(payload.getBufferLength(12)).thenReturn(13);
+        assertThat(FirebirdBatchBlobSegmentsCommandPacket.getLength(payload), is(25));
+        verify(payload).getBufferLength(12);
     }
 }
